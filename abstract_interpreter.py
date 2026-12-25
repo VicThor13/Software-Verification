@@ -7,6 +7,7 @@ from abc import ABC, abstractmethod
 from enum import Enum
 from typing import Dict, List, Optional, Set, Tuple, Union, Any
 from dataclasses import dataclass
+import re
 import sys
 
 # ============================================================================
@@ -142,6 +143,10 @@ class Seq(Stmt):
     def __str__(self):
         return f"{self.first}; {self.second}"
 
+def block(stmt: Stmt) -> str:
+    """Show a sequence between parentheses inside a loop or a branch"""
+    return f"({stmt})" if isinstance(stmt, Seq) else str(stmt)
+
 @dataclass
 class If(Stmt):
     cond: BExp
@@ -149,7 +154,7 @@ class If(Stmt):
     else_branch: Stmt
     
     def __str__(self):
-        return f"if {self.cond} then {self.then_branch} else {self.else_branch}"
+        return f"if {self.cond} then {block(self.then_branch)} else {block(self.else_branch)}"
 
 @dataclass
 class While(Stmt):
@@ -157,7 +162,7 @@ class While(Stmt):
     body: Stmt
     
     def __str__(self):
-        return f"while {self.cond} do {self.body}"
+        return f"while {self.cond} do {block(self.body)}"
 
 # ============================================================================
 # 2. ABSTRACT DOMAIN INTERFACE
@@ -240,18 +245,24 @@ class Interval(AbstractDomain):
             self.upper = float('-inf')
         else:
             self._is_bottom = False
-            self.lower = max(lower, m) if m != float('-inf') else lower
-            self.upper = min(upper, n) if n != float('inf') else upper
-            
-            # Check if interval is empty due to bounds
-            if self.lower > self.upper:
-                self._is_bottom = True
+            # A bound outside [m, n] is approximated outwards, to stay sound:
+            # with n = 10, the value 11 becomes [10, +∞], never ⊥
+            if lower < m:
+                lower = float('-inf')
+            elif lower > n:
+                lower = n
+            if upper > n:
+                upper = float('inf')
+            elif upper < m:
+                upper = m
+            self.lower = lower
+            self.upper = upper
     
     def bottom(self) -> 'Interval':
         return Interval(1, 0, self.m, self.n)  # Empty interval
     
     def top(self) -> 'Interval':
-        return Interval(self.m, self.n, self.m, self.n)
+        return Interval(float('-inf'), float('inf'), self.m, self.n)
     
     def leq(self, other: 'Interval') -> bool:
         if self.is_bottom():
@@ -288,11 +299,11 @@ class Interval(AbstractDomain):
         
         # Widen lower bound if decreasing
         if other.lower < self.lower:
-            lower = self.m  # -∞ or m
+            lower = float('-inf')
         
         # Widen upper bound if increasing
         if other.upper > self.upper:
-            upper = self.n  # +∞ or n
+            upper = float('inf')
             
         return Interval(lower, upper, self.m, self.n)
     
@@ -310,13 +321,13 @@ class Interval(AbstractDomain):
         if other.lower < self.lower:
             # Find largest threshold ≤ other.lower
             candidate_thresholds = [t for t in thresholds if t <= other.lower]
-            lower = max(candidate_thresholds) if candidate_thresholds else self.m
+            lower = max(candidate_thresholds) if candidate_thresholds else float('-inf')
         
         # Find appropriate threshold for upper bound
         if other.upper > self.upper:
             # Find smallest threshold ≥ other.upper
             candidate_thresholds = [t for t in thresholds if t >= other.upper]
-            upper = min(candidate_thresholds) if candidate_thresholds else self.n
+            upper = min(candidate_thresholds) if candidate_thresholds else float('inf')
             
         return Interval(lower, upper, self.m, self.n)
     
@@ -328,7 +339,7 @@ class Interval(AbstractDomain):
         return self._is_bottom or self.lower > self.upper
     
     def is_top(self) -> bool:
-        return (self.lower == self.m and self.upper == self.n)
+        return (self.lower == float('-inf') and self.upper == float('inf'))
     
     def add(self, other: 'Interval') -> 'Interval':
         """Abstract addition"""
@@ -351,53 +362,52 @@ class Interval(AbstractDomain):
         if self.is_bottom() or other.is_bottom():
             return self.bottom()
         
-        # Compute all corner products
+        # Compute all corner products (0 * ∞ counts as 0)
         products = [
-            self.lower * other.lower,
-            self.lower * other.upper,
-            self.upper * other.lower,
-            self.upper * other.upper
+            0 if a == 0 or b == 0 else a * b
+            for a in (self.lower, self.upper)
+            for b in (other.lower, other.upper)
         ]
         lower = min(products)
         upper = max(products)
         return Interval(lower, upper, self.m, self.n)
     
+    def contains_zero(self) -> bool:
+        return not self.is_bottom() and self.lower <= 0 <= self.upper
+    
     def div(self, other: 'Interval') -> 'Interval':
         """
-        Abstract division with division-by-zero detection
-        Returns bottom if division by zero is possible
+        Abstract integer division (rounded down)
+        Executions that divide by zero stop, so 0 is removed from the denominator.
+        The result is ⊥ only if the denominator can be nothing but 0.
         """
         if self.is_bottom() or other.is_bottom():
             return self.bottom()
         
-        # Check for possible division by zero
-        if other.lower <= 0 <= other.upper:
-            # Division by zero possible -> return bottom
-            return self.bottom()
-        
-        # No zero in denominator
-        products = []
-        if other.lower > 0 or other.upper < 0:
-            # Denominator is strictly positive or negative
+        result = self.bottom()
+        # Negative part, then positive part of the denominator
+        for low, high in ((other.lower, min(other.upper, -1)), (max(other.lower, 1), other.upper)):
+            if low > high:
+                continue
             corners = [
-                (self.lower, other.lower),
-                (self.lower, other.upper),
-                (self.upper, other.lower),
-                (self.upper, other.upper)
+                self._div_bound(num, den)
+                for num in (self.lower, self.upper)
+                for den in (low, high)
             ]
-            for num, den in corners:
-                if den != 0:
-                    products.append(num // den)  # Integer division
-        else:
-            # Denominator contains 0 but not crossing? shouldn't happen
-            return self.bottom()
-            
-        if not products:
-            return self.bottom()
-            
-        lower = min(products)
-        upper = max(products)
-        return Interval(lower, upper, self.m, self.n)
+            result = result.join(Interval(min(corners), max(corners), self.m, self.n))
+        return result
+    
+    @staticmethod
+    def _div_bound(num, den):
+        """num // den, extended to infinite bounds"""
+        if num == 0:
+            return 0
+        same_sign = (num > 0) == (den > 0)
+        if abs(den) == float('inf'):
+            return 0 if same_sign else -1
+        if abs(num) == float('inf'):
+            return float('inf') if same_sign else float('-inf')
+        return num // den
     
     def __str__(self) -> str:
         if self.is_bottom():
@@ -429,7 +439,7 @@ class AbstractState:
         self.vars[var] = value
     
     def get_var(self, var: str) -> AbstractDomain:
-        return self.vars.get(var, self.domain_class(self.m, self.n, self.m, self.n).top())
+        return self.vars.get(var, self.domain_class(0, 0, self.m, self.n).top())
     
     def bottom(self) -> 'AbstractState':
         """Smashed bottom: all variables are bottom"""
@@ -503,7 +513,7 @@ class CFGNode:
     
     def __init__(self, stmt: Optional[Stmt] = None, label: str = ""):
         self.stmt = stmt
-        self.label = label or f"L{id(self) % 1000}"
+        self.label = label or "?"  # CFG gives each statement a unique label
         self.successors: List['CFGNode'] = []
         self.predecessors: List['CFGNode'] = []
     
@@ -524,7 +534,12 @@ class CFG:
         self.nodes: List[CFGNode] = []
         self.entry: Optional[CFGNode] = None
         self.exit: Optional[CFGNode] = None
+        self._label_count = 0
         self.build_cfg()
+    
+    def _new_label(self) -> str:
+        self._label_count += 1
+        return f"L{self._label_count}"
     
     def build_cfg(self):
         """Build CFG from program"""
@@ -548,7 +563,7 @@ class CFG:
         """Build CFG for a statement, return outgoing nodes"""
         
         if isinstance(stmt, Assign) or isinstance(stmt, Skip):
-            node = CFGNode(stmt)
+            node = CFGNode(stmt, self._new_label())
             self.nodes.append(node)
             for inc in incoming:
                 inc.add_successor(node)
@@ -561,7 +576,7 @@ class CFG:
             return self._build_cfg_stmt(stmt.second, mid_nodes)
         
         elif isinstance(stmt, If):
-            node = CFGNode(stmt)
+            node = CFGNode(stmt, self._new_label())
             self.nodes.append(node)
             for inc in incoming:
                 inc.add_successor(node)
@@ -575,7 +590,7 @@ class CFG:
         
         elif isinstance(stmt, While):
             # Create loop header node
-            header = CFGNode(stmt)
+            header = CFGNode(stmt, self._new_label())
             self.nodes.append(header)
             
             # Connect incoming nodes to header
@@ -630,6 +645,10 @@ class AbstractInterpreter:
         
         # For threshold widening
         self.thresholds: Set[int] = set()
+        
+        # Statements where a division by zero is possible: label -> statement
+        self.alarms: Dict[str, Stmt] = {}
+        self._current_node: Optional[CFGNode] = None
     
     def extract_constants(self, program: Stmt) -> Set[int]:
         """Extract all integer constants from program for threshold widening"""
@@ -677,6 +696,7 @@ class AbstractInterpreter:
         """
         # Extract constants for threshold widening
         self.thresholds = self.extract_constants(program)
+        self.alarms = {}
         
         # Build CFG
         cfg = CFG(program)
@@ -750,6 +770,7 @@ class AbstractInterpreter:
     
     def transfer(self, node: CFGNode, state: AbstractState) -> AbstractState:
         """Abstract transfer function for a CFG node"""
+        self._current_node = node
         if not node.stmt:
             return state  # Entry/exit node
         
@@ -780,7 +801,8 @@ class AbstractInterpreter:
                 return state
         
         elif isinstance(stmt, While):
-            # For while header, just pass through state
+            # The condition is evaluated for its divisions, not used to refine the state
+            self.eval_bexp(stmt.cond, state)
             return state
         
         return state
@@ -818,11 +840,13 @@ class AbstractInterpreter:
             left = self.eval_aexp(exp.left, state)
             right = self.eval_aexp(exp.right, state)
             if isinstance(left, Interval) and isinstance(right, Interval):
+                if right.contains_zero() and not left.is_bottom() and self._current_node:
+                    self.alarms[self._current_node.label] = self._current_node.stmt
                 return left.div(right)
             return left.join(right)
         
         # Default: return top
-        return self.domain_class(self.m, self.n, self.m, self.n).top()
+        return self.domain_class(0, 0, self.m, self.n).top()
     
     def eval_bexp(self, exp: BExp, state: AbstractState) -> str:
         """
@@ -933,121 +957,177 @@ class AbstractInterpreter:
 # 7. PARSER (SIMPLIFIED)
 # ============================================================================
 
+class ParseError(ValueError):
+    """The program does not follow the While syntax"""
+
 class Parser:
-    """Simple parser for While language"""
+    """
+    Recursive descent parser for the While language
+    
+    stmts  ::= stmt (';' stmt)* [';']
+    stmt   ::= VAR ':=' aexp | skip | '(' stmts ')'
+             | if bexp then stmt else stmt | while bexp do stmt
+    bexp   ::= band (('∨' | '||') band)*
+    band   ::= bnot (('∧' | '&&') bnot)*
+    bnot   ::= ('¬' | '!') bnot | true | false | '(' bexp ')' | aexp CMP aexp
+    aexp   ::= term (('+' | '-') term)*
+    term   ::= factor (('*' | '÷' | '/') factor)*
+    factor ::= NUM | VAR | '-' factor | '(' aexp ')'
+    CMP    ::= '=' | '≤' | '<=' | '<' | '≥' | '>=' | '>'
+    """
+    
+    TOKEN = re.compile(r"\s*(?:(\d+)|([A-Za-z_]\w*)|(:=|<=|>=|&&|\|\||[-+*/÷=≤≥<>¬!∧∨();]))")
+    KEYWORDS = {"while", "do", "if", "then", "else", "skip", "true", "false"}
+    
+    def __init__(self, code: str):
+        self.tokens: List[str] = []
+        self.pos = 0
+        code = code.rstrip()
+        index = 0
+        while index < len(code):
+            match = self.TOKEN.match(code, index)
+            if not match:
+                raise ParseError(f"Unexpected character: {code[index:].strip()[0]!r}")
+            self.tokens.append(match.group().strip())
+            index = match.end()
     
     @staticmethod
     def parse_program(code: str) -> Stmt:
         """Parse a While program from string"""
-        # This is a simplified parser for demonstration
-        # In practice, use a proper parser generator
-        
-        # Example: "x := 0; while x < 10 do x := x + 1"
-        lines = [line.strip() for line in code.split(';')]
-        
-        if len(lines) == 1:
-            return Parser._parse_stmt(lines[0])
-        else:
-            stmts = [Parser._parse_stmt(line) for line in lines if line]
-            result = stmts[0]
-            for stmt in stmts[1:]:
-                result = Seq(result, stmt)
-            return result
+        parser = Parser(code)
+        program = parser._stmts()
+        if parser._peek() is not None:
+            raise ParseError(f"Unexpected token: {parser._peek()!r}")
+        return program
     
-    @staticmethod
-    def _parse_stmt(line: str) -> Stmt:
-        line = line.strip()
-        
-        if line.startswith("while"):
-            # Parse: while COND do BODY
-            cond_start = line.find("while") + 5
-            do_pos = line.find("do")
-            cond = line[cond_start:do_pos].strip()
-            body = line[do_pos+2:].strip()
-            
-            cond_exp = Parser._parse_bexp(cond)
-            body_stmt = Parser._parse_stmt(body)
-            return While(cond_exp, body_stmt)
-        
-        elif line.startswith("if"):
-            # Parse: if COND then S1 else S2
-            cond_start = line.find("if") + 2
-            then_pos = line.find("then")
-            else_pos = line.find("else")
-            
-            cond = line[cond_start:then_pos].strip()
-            then_branch = line[then_pos+4:else_pos].strip()
-            else_branch = line[else_pos+4:].strip()
-            
-            cond_exp = Parser._parse_bexp(cond)
-            then_stmt = Parser._parse_stmt(then_branch)
-            else_stmt = Parser._parse_stmt(else_branch)
-            return If(cond_exp, then_stmt, else_stmt)
-        
-        elif ":=" in line:
-            # Assignment
-            var, exp = line.split(":=")
-            var = var.strip()
-            exp = exp.strip()
-            
-            aexp = Parser._parse_aexp(exp)
-            return Assign(var, aexp)
-        
-        elif line == "skip":
+    def _peek(self) -> Optional[str]:
+        return self.tokens[self.pos] if self.pos < len(self.tokens) else None
+    
+    def _accept(self, *expected: str) -> Optional[str]:
+        """Consume and return the next token if it is one of those expected"""
+        token = self._peek()
+        if token in expected:
+            self.pos += 1
+            return token
+        return None
+    
+    def _expect(self, expected: str):
+        if not self._accept(expected):
+            raise ParseError(f"Expected {expected!r}, found {self._peek()!r}")
+    
+    def _stmts(self) -> Stmt:
+        result = self._stmt()
+        while self._accept(";"):
+            if self._peek() in (None, ")"):
+                break
+            result = Seq(result, self._stmt())
+        return result
+    
+    def _stmt(self) -> Stmt:
+        if self._accept("("):
+            body = self._stmts()
+            self._expect(")")
+            return body
+        if self._accept("skip"):
             return Skip()
-        
-        return Skip()
+        if self._accept("while"):
+            cond = self._bexp()
+            self._expect("do")
+            return While(cond, self._stmt())
+        if self._accept("if"):
+            cond = self._bexp()
+            self._expect("then")
+            then_branch = self._stmt()
+            self._expect("else")
+            return If(cond, then_branch, self._stmt())
+        var = self._variable()
+        self._expect(":=")
+        return Assign(var, self._aexp())
     
-    @staticmethod
-    def _parse_aexp(exp: str) -> AExp:
-        exp = exp.strip()
-        
-        # Check for operators
-        if '+' in exp:
-            left, right = exp.split('+', 1)
-            return Add(Parser._parse_aexp(left), Parser._parse_aexp(right))
-        elif '-' in exp:
-            left, right = exp.split('-', 1)
-            return Sub(Parser._parse_aexp(left), Parser._parse_aexp(right))
-        elif '*' in exp:
-            left, right = exp.split('*', 1)
-            return Mul(Parser._parse_aexp(left), Parser._parse_aexp(right))
-        elif '÷' in exp or '/' in exp:
-            sep = '÷' if '÷' in exp else '/'
-            left, right = exp.split(sep, 1)
-            return Div(Parser._parse_aexp(left), Parser._parse_aexp(right))
-        elif exp.isdigit() or (exp[0] == '-' and exp[1:].isdigit()):
-            return Num(int(exp))
-        else:
-            return Var(exp)
+    def _variable(self) -> str:
+        token = self._peek()
+        if token is None or token in self.KEYWORDS or not (token[0].isalpha() or token[0] == "_"):
+            raise ParseError(f"Expected a variable, found {token!r}")
+        self.pos += 1
+        return token
     
-    @staticmethod
-    def _parse_bexp(exp: str) -> BExp:
-        exp = exp.strip()
-        
-        if '=' in exp:
-            left, right = exp.split('=', 1)
-            return Eq(Parser._parse_aexp(left), Parser._parse_aexp(right))
-        elif '≤' in exp or '<=' in exp:
-            sep = '≤' if '≤' in exp else '<='
-            left, right = exp.split(sep, 1)
-            return Leq(Parser._parse_aexp(left), Parser._parse_aexp(right))
-        elif exp == "true":
+    def _bexp(self) -> BExp:
+        left = self._band()
+        while self._accept("∨", "||"):
+            left = Or(left, self._band())
+        return left
+    
+    def _band(self) -> BExp:
+        left = self._bnot()
+        while self._accept("∧", "&&"):
+            left = And(left, self._bnot())
+        return left
+    
+    def _bnot(self) -> BExp:
+        if self._accept("¬", "!"):
+            return Not(self._bnot())
+        if self._accept("true"):
             return Bool(True)
-        elif exp == "false":
+        if self._accept("false"):
             return Bool(False)
-        elif exp.startswith("¬") or exp.startswith("!"):
-            return Not(Parser._parse_bexp(exp[1:]))
-        elif '∧' in exp or '&&' in exp:
-            sep = '∧' if '∧' in exp else '&&'
-            left, right = exp.split(sep, 1)
-            return And(Parser._parse_bexp(left), Parser._parse_bexp(right))
-        elif '∨' in exp or '||' in exp:
-            sep = '∨' if '∨' in exp else '||'
-            left, right = exp.split(sep, 1)
-            return Or(Parser._parse_bexp(left), Parser._parse_bexp(right))
-        
-        return Bool(True)  # Default
+        if self._peek() == "(":
+            # '(' opens either a condition or an arithmetic expression: try both
+            start = self.pos
+            try:
+                return self._comparison()
+            except ParseError:
+                self.pos = start
+            self._expect("(")
+            inner = self._bexp()
+            self._expect(")")
+            return inner
+        return self._comparison()
+    
+    def _comparison(self) -> BExp:
+        left = self._aexp()
+        operator = self._accept("=", "≤", "<=", "<", "≥", ">=", ">")
+        if not operator:
+            raise ParseError(f"Expected a comparison, found {self._peek()!r}")
+        right = self._aexp()
+        if operator == "=":
+            return Eq(left, right)
+        if operator in ("≤", "<="):
+            return Leq(left, right)
+        if operator in ("≥", ">="):
+            return Leq(right, left)
+        if operator == "<":
+            return Not(Leq(right, left))
+        return Not(Leq(left, right))
+    
+    def _aexp(self) -> AExp:
+        left = self._term()
+        while True:
+            operator = self._accept("+", "-")
+            if not operator:
+                return left
+            left = (Add if operator == "+" else Sub)(left, self._term())
+    
+    def _term(self) -> AExp:
+        left = self._factor()
+        while True:
+            operator = self._accept("*", "÷", "/")
+            if not operator:
+                return left
+            left = (Mul if operator == "*" else Div)(left, self._factor())
+    
+    def _factor(self) -> AExp:
+        if self._accept("-"):
+            inner = self._factor()
+            return Num(-inner.value) if isinstance(inner, Num) else Sub(Num(0), inner)
+        if self._accept("("):
+            inner = self._aexp()
+            self._expect(")")
+            return inner
+        token = self._peek()
+        if token is not None and token.isdigit():
+            self.pos += 1
+            return Num(int(token))
+        return Var(self._variable())
 
 # ============================================================================
 # 8. EXAMPLE PROGRAMS AND TESTING
@@ -1060,7 +1140,7 @@ def example1():
     print("=" * 60)
     
     # Parse program
-    code = "x := 0; while x ≤ 9 do x := x + 1"
+    code = "x := 0; while x < 10 do x := x + 1"
     program = Parser.parse_program(code)
     print(f"Program: {program}")
     
@@ -1114,10 +1194,8 @@ def example2():
     
     # Check for division by zero
     print("\nDivision-by-zero analysis:")
-    for node_label, state in results.items():
-        if state.is_bottom():
-            print(f"⚠️  Potential division by zero at node {node_label}")
-            print(f"   State becomes bottom: {state}")
+    for label, stmt in ai.alarms.items():
+        print(f"⚠️  Possible division by zero at {label}: {stmt}")
 
 def example3():
     """Example 3: Bounded intervals without widening"""
@@ -1169,7 +1247,7 @@ def example4():
 
 if __name__ == "__main__":
     print("ABSTRACT INTERPRETER FOR WHILE LANGUAGE")
-    print("Victor Bément - Software Verification Course 2025-2026")
+    print("Victor Brement - Software Verification Course 2025-2026")
     print()
     
     # Run examples
